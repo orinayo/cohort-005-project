@@ -1,4 +1,13 @@
-import { and, count, countDistinct, desc, eq, isNotNull, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  countDistinct,
+  desc,
+  eq,
+  isNotNull,
+  isNull,
+  sql,
+} from "drizzle-orm";
 import { db } from "~/db";
 import {
   coupons,
@@ -11,10 +20,17 @@ import {
   PurchaseType,
   refundRequests,
   RefundRequestStatus,
+  refunds,
+  RefundStatus,
+  UserRole,
   users,
   videoWatchEvents,
 } from "~/db/schema";
-import { type AppDb, isActivelyEnrolled } from "~/lib/enrolments.server";
+import {
+  type AppDb,
+  endEnrolment,
+  isActivelyEnrolled,
+} from "~/lib/enrolments.server";
 import { getDiscountForCountry } from "~/lib/ppp";
 import { formatPrice } from "~/lib/utils";
 
@@ -40,6 +56,45 @@ export type CreateRefundRequestResult =
       status: 403 | 404 | 409;
       message: string;
     };
+
+export type RefundEligibilityChecklist =
+  | {
+      purchaseType: PurchaseType.Individual;
+      daysSincePurchase: number;
+      withinRefundWindow: boolean;
+      underUsageLimit: boolean;
+      watchTimeSeconds: number;
+      noClaimedSeats: null;
+      claimedSeatsCount: null;
+    }
+  | {
+      purchaseType: PurchaseType.TeamLicence;
+      daysSincePurchase: number;
+      withinRefundWindow: boolean;
+      underUsageLimit: null;
+      watchTimeSeconds: null;
+      noClaimedSeats: boolean;
+      claimedSeatsCount: number;
+    };
+
+export type ApproveRefundRequestResult =
+  | {
+      ok: true;
+      refundRequest: typeof refundRequests.$inferSelect;
+      refund: typeof refunds.$inferSelect;
+    }
+  | { ok: false; status: 403 | 404 | 409; message: string };
+
+export type DeclineRefundRequestResult =
+  | {
+      ok: true;
+      refundRequest: typeof refundRequests.$inferSelect;
+    }
+  | { ok: false; status: 403 | 404 | 409; message: string };
+
+export type TransitionRefundResult =
+  | { ok: true; refund: typeof refunds.$inferSelect }
+  | { ok: false; status: 404 | 409; message: string };
 
 const MS_PER_DAY = 86_400_000;
 
@@ -483,4 +538,426 @@ export function createRefundRequest(
   );
 
   return { ok: true, refundRequest, refundableAmount };
+}
+
+export function evaluateEligibility(
+  refundRequestId: number,
+  now: Date = new Date(),
+  database: AppDb = db
+): RefundEligibilityChecklist | null {
+  const refundRequest = database
+    .select()
+    .from(refundRequests)
+    .where(eq(refundRequests.id, refundRequestId))
+    .get();
+
+  if (!refundRequest) {
+    return null;
+  }
+
+  const purchase = database
+    .select()
+    .from(purchases)
+    .where(eq(purchases.id, refundRequest.purchaseId))
+    .get();
+
+  if (!purchase) {
+    return null;
+  }
+
+  const withinRefundWindow = isWithinRefundWindow(
+    purchase.createdAt,
+    new Date(refundRequest.requestedAt)
+  );
+  const elapsedDays = daysSincePurchase(purchase.createdAt, now);
+
+  if (purchase.type === PurchaseType.TeamLicence) {
+    const claimedSeatsCount = countClaimedSeats(purchase.id, database);
+    return {
+      purchaseType: purchase.type,
+      daysSincePurchase: elapsedDays,
+      withinRefundWindow,
+      underUsageLimit: null,
+      watchTimeSeconds: null,
+      noClaimedSeats: claimedSeatsCount === 0,
+      claimedSeatsCount,
+    };
+  }
+
+  const watchTimeSeconds = getWatchTimeSeconds(
+    purchase.userId,
+    purchase.courseId,
+    database
+  );
+  return {
+    purchaseType: purchase.type,
+    daysSincePurchase: elapsedDays,
+    withinRefundWindow,
+    underUsageLimit: watchTimeSeconds < USAGE_LIMIT_SECONDS,
+    watchTimeSeconds,
+    noClaimedSeats: null,
+    claimedSeatsCount: null,
+  };
+}
+
+function isPlatformAdmin(userId: number, database: AppDb): boolean {
+  const actor = database
+    .select({ role: users.role })
+    .from(users)
+    .where(eq(users.id, userId))
+    .get();
+  return actor?.role === UserRole.Admin;
+}
+
+function resolveNotOpenRefundRequest(
+  refundRequestId: number,
+  database: AppDb
+): { ok: false; status: 404 | 409; message: string } {
+  const existing = database
+    .select({
+      id: refundRequests.id,
+      resolvedByUserId: refundRequests.resolvedByUserId,
+    })
+    .from(refundRequests)
+    .where(eq(refundRequests.id, refundRequestId))
+    .get();
+
+  if (!existing) {
+    return { ok: false, status: 404, message: "Refund request not found." };
+  }
+
+  let resolverName = "another Platform Admin";
+  if (existing.resolvedByUserId !== null) {
+    const resolver = database
+      .select({ name: users.name })
+      .from(users)
+      .where(eq(users.id, existing.resolvedByUserId))
+      .get();
+    if (resolver) {
+      resolverName = resolver.name;
+    }
+  }
+
+  return {
+    ok: false,
+    status: 409,
+    message: `This request was already decided by ${resolverName}.`,
+  };
+}
+
+function buildRefundApprovedEmail(input: {
+  buyerName: string;
+  buyerEmail: string;
+  courseTitle: string;
+  purchaseType: PurchaseType;
+  amount: number;
+}) {
+  const endedSentence =
+    input.purchaseType === PurchaseType.TeamLicence
+      ? `Your team licence for "${input.courseTitle}" has ended and its seats can no longer be claimed.`
+      : `Your enrolment in "${input.courseTitle}" has ended.`;
+
+  return {
+    to: input.buyerEmail,
+    subject: `Refund request approved — ${input.courseTitle}`,
+    body: [
+      `Hi ${input.buyerName},`,
+      "",
+      `Your refund request for "${input.courseTitle}" has been approved.`,
+      endedSentence,
+      `A refund of ${formatPrice(input.amount)} is now being processed.`,
+      "",
+      "— The Cadence team",
+    ].join("\n"),
+  };
+}
+
+function buildRefundDeclinedEmail(input: {
+  buyerName: string;
+  buyerEmail: string;
+  courseTitle: string;
+  purchaseType: PurchaseType;
+  declineNote: string | null;
+}) {
+  const activeSentence =
+    input.purchaseType === PurchaseType.TeamLicence
+      ? `Your team licence for "${input.courseTitle}" is active again and its seats can be claimed as before.`
+      : `Your enrolment in "${input.courseTitle}" remains active.`;
+
+  const lines = [
+    `Hi ${input.buyerName},`,
+    "",
+    `Your refund request for "${input.courseTitle}" was declined.`,
+    activeSentence,
+  ];
+
+  if (input.declineNote) {
+    lines.push("", "Note from our team:", input.declineNote);
+  }
+
+  lines.push("", "— The Cadence team");
+
+  return {
+    to: input.buyerEmail,
+    subject: `Refund request declined — ${input.courseTitle}`,
+    body: lines.join("\n"),
+  };
+}
+
+function loadRefundRequestContext(purchaseId: number, database: AppDb) {
+  const purchase = database
+    .select()
+    .from(purchases)
+    .where(eq(purchases.id, purchaseId))
+    .get();
+
+  if (!purchase) {
+    throw new Error("Referenced purchase not found.");
+  }
+
+  const course = database
+    .select()
+    .from(courses)
+    .where(eq(courses.id, purchase.courseId))
+    .get();
+
+  if (!course) {
+    throw new Error("Referenced course not found.");
+  }
+
+  const buyer = database
+    .select()
+    .from(users)
+    .where(eq(users.id, purchase.userId))
+    .get();
+
+  if (!buyer) {
+    throw new Error("Referenced buyer not found.");
+  }
+
+  return { purchase, course, buyer };
+}
+
+export function approveRefundRequest(
+  input: {
+    refundRequestId: number;
+    platformAdminId: number;
+    now?: Date;
+  },
+  database: AppDb = db
+): ApproveRefundRequestResult {
+  const now = input.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  const txResult = database.transaction((tx) => {
+    if (!isPlatformAdmin(input.platformAdminId, tx)) {
+      return {
+        ok: false as const,
+        status: 403 as const,
+        message: "Only Platform Admins can decide refund requests.",
+      };
+    }
+
+    const updated = tx
+      .update(refundRequests)
+      .set({
+        status: RefundRequestStatus.Approved,
+        resolvedAt: nowIso,
+        resolvedByUserId: input.platformAdminId,
+      })
+      .where(
+        and(
+          eq(refundRequests.id, input.refundRequestId),
+          eq(refundRequests.status, RefundRequestStatus.Open)
+        )
+      )
+      .returning()
+      .all()[0];
+
+    if (!updated) {
+      return resolveNotOpenRefundRequest(input.refundRequestId, tx);
+    }
+
+    const { purchase, course, buyer } = loadRefundRequestContext(
+      updated.purchaseId,
+      tx
+    );
+
+    if (purchase.type === PurchaseType.TeamLicence) {
+      tx.update(coupons)
+        .set({ endedAt: nowIso })
+        .where(
+          and(eq(coupons.purchaseId, purchase.id), isNull(coupons.endedAt))
+        )
+        .run();
+    } else {
+      endEnrolment(purchase.userId, purchase.courseId, now, tx);
+    }
+
+    const amount = calculateRefundableAmount(purchase, course);
+
+    const refund = tx
+      .insert(refunds)
+      .values({
+        refundRequestId: updated.id,
+        amount,
+        status: RefundStatus.Processing,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning()
+      .get();
+
+    return {
+      ok: true as const,
+      refundRequest: updated,
+      refund,
+      email: buildRefundApprovedEmail({
+        buyerName: buyer.name,
+        buyerEmail: buyer.email,
+        courseTitle: course.title,
+        purchaseType: purchase.type,
+        amount,
+      }),
+    };
+  });
+
+  if (!txResult.ok) {
+    return txResult;
+  }
+
+  logEmail(txResult.email);
+
+  return {
+    ok: true,
+    refundRequest: txResult.refundRequest,
+    refund: txResult.refund,
+  };
+}
+
+export function declineRefundRequest(
+  input: {
+    refundRequestId: number;
+    platformAdminId: number;
+    declineNote?: string;
+    now?: Date;
+  },
+  database: AppDb = db
+): DeclineRefundRequestResult {
+  const now = input.now ?? new Date();
+  const nowIso = now.toISOString();
+  const trimmedNote = input.declineNote?.trim() || null;
+
+  const txResult = database.transaction((tx) => {
+    if (!isPlatformAdmin(input.platformAdminId, tx)) {
+      return {
+        ok: false as const,
+        status: 403 as const,
+        message: "Only Platform Admins can decide refund requests.",
+      };
+    }
+
+    const updated = tx
+      .update(refundRequests)
+      .set({
+        status: RefundRequestStatus.Declined,
+        resolvedAt: nowIso,
+        resolvedByUserId: input.platformAdminId,
+        declineNote: trimmedNote,
+      })
+      .where(
+        and(
+          eq(refundRequests.id, input.refundRequestId),
+          eq(refundRequests.status, RefundRequestStatus.Open)
+        )
+      )
+      .returning()
+      .all()[0];
+
+    if (!updated) {
+      return resolveNotOpenRefundRequest(input.refundRequestId, tx);
+    }
+
+    const { purchase, course, buyer } = loadRefundRequestContext(
+      updated.purchaseId,
+      tx
+    );
+
+    return {
+      ok: true as const,
+      refundRequest: updated,
+      email: buildRefundDeclinedEmail({
+        buyerName: buyer.name,
+        buyerEmail: buyer.email,
+        courseTitle: course.title,
+        purchaseType: purchase.type,
+        declineNote: trimmedNote,
+      }),
+    };
+  });
+
+  if (!txResult.ok) {
+    return txResult;
+  }
+
+  logEmail(txResult.email);
+
+  return {
+    ok: true,
+    refundRequest: txResult.refundRequest,
+  };
+}
+
+function transitionRefundStatus(
+  refundId: number,
+  nextStatus: RefundStatus.Issued | RefundStatus.Failed,
+  now: Date,
+  database: AppDb
+): TransitionRefundResult {
+  const nowIso = now.toISOString();
+
+  const updated = database
+    .update(refunds)
+    .set({ status: nextStatus, updatedAt: nowIso })
+    .where(
+      and(eq(refunds.id, refundId), eq(refunds.status, RefundStatus.Processing))
+    )
+    .returning()
+    .all()[0];
+
+  if (updated) {
+    return { ok: true, refund: updated };
+  }
+
+  const existing = database
+    .select({ status: refunds.status })
+    .from(refunds)
+    .where(eq(refunds.id, refundId))
+    .get();
+
+  if (!existing) {
+    return { ok: false, status: 404, message: "Refund not found." };
+  }
+
+  return {
+    ok: false,
+    status: 409,
+    message: `Refund is already ${existing.status} and cannot be marked ${nextStatus}.`,
+  };
+}
+
+export function markRefundIssued(
+  refundId: number,
+  now: Date = new Date(),
+  database: AppDb = db
+): TransitionRefundResult {
+  return transitionRefundStatus(refundId, RefundStatus.Issued, now, database);
+}
+
+export function markRefundFailed(
+  refundId: number,
+  now: Date = new Date(),
+  database: AppDb = db
+): TransitionRefundResult {
+  return transitionRefundStatus(refundId, RefundStatus.Failed, now, database);
 }

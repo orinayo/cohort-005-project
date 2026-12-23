@@ -4,6 +4,7 @@ import {
   coupons,
   courses,
   CourseStatus,
+  enrollments,
   lessons,
   lessonProgress,
   LessonProgressStatus,
@@ -12,13 +13,19 @@ import {
   PurchaseType,
   refundRequests,
   RefundRequestStatus,
+  refunds,
+  RefundStatus,
   teams,
   UserRole,
   users,
   videoWatchEvents,
 } from "~/db/schema";
 import { createTestDb, seedBaseData } from "~/test/setup";
-import { endEnrolment, grantEnrolment } from "./enrolments.server";
+import {
+  endEnrolment,
+  grantEnrolment,
+  isActivelyEnrolled,
+} from "./enrolments.server";
 import {
   REFUND_WINDOW_DAYS,
   USAGE_LIMIT_SECONDS,
@@ -36,6 +43,11 @@ import {
   getIndividualRefundOffer,
   logEmail,
   createRefundRequest,
+  evaluateEligibility,
+  approveRefundRequest,
+  declineRefundRequest,
+  markRefundIssued,
+  markRefundFailed,
 } from "./refunds.server";
 
 afterEach(() => {
@@ -1210,5 +1222,1263 @@ describe("refunds.server — Team Licence eligibility, freeze state & submission
       )
     );
     expect(result.ok).toBe(true);
+  });
+});
+
+function createAdminUser(
+  testDb: ReturnType<typeof createTestDb>,
+  name = "Platform Admin",
+  email = "admin@example.com"
+) {
+  return testDb
+    .insert(users)
+    .values({
+      name,
+      email,
+      role: UserRole.Admin,
+    })
+    .returning()
+    .get();
+}
+
+describe("refunds.server — evaluateEligibility", () => {
+  it("evaluates Individual Purchase window on requestedAt and watch time as of now", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const mod = testDb
+      .insert(modules)
+      .values({ courseId: course.id, title: "Mod 1", position: 1 })
+      .returning()
+      .get();
+    const lesson = testDb
+      .insert(lessons)
+      .values({ moduleId: mod.id, title: "L1", position: 1 })
+      .returning()
+      .get();
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    // Requested on day 10 (inside 14-day window) with 30m watched
+    testDb
+      .insert(videoWatchEvents)
+      .values({
+        userId: user.id,
+        lessonId: lesson.id,
+        eventType: "pause",
+        positionSeconds: 1800,
+      })
+      .run();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Changed my mind",
+        requestedAt: "2026-12-11T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    // Admin reviews late on day 25: withinRefundWindow stays true because requestedAt was day 10
+    const reviewNow = new Date("2026-12-26T10:00:00.000Z");
+    expect(evaluateEligibility(request.id, reviewNow, testDb)).toEqual({
+      purchaseType: PurchaseType.Individual,
+      daysSincePurchase: 25,
+      withinRefundWindow: true,
+      underUsageLimit: true,
+      watchTimeSeconds: 1800,
+      noClaimedSeats: null,
+      claimedSeatsCount: null,
+    });
+
+    // Learner keeps watching past 2 hours after submitting -> underUsageLimit flips to false
+    testDb
+      .insert(videoWatchEvents)
+      .values({
+        userId: user.id,
+        lessonId: lesson.id,
+        eventType: "pause",
+        positionSeconds: USAGE_LIMIT_SECONDS,
+      })
+      .run();
+
+    expect(evaluateEligibility(request.id, reviewNow, testDb)).toEqual({
+      purchaseType: PurchaseType.Individual,
+      daysSincePurchase: 25,
+      withinRefundWindow: true,
+      underUsageLimit: false,
+      watchTimeSeconds: USAGE_LIMIT_SECONDS,
+      noClaimedSeats: null,
+      claimedSeatsCount: null,
+    });
+
+    // Request submitted outside the 14-day window -> withinRefundWindow is false
+    const lateRequest = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Submitted late",
+        requestedAt: "2026-12-16T00:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    expect(
+      evaluateEligibility(lateRequest.id, reviewNow, testDb)?.withinRefundWindow
+    ).toBe(false);
+  });
+
+  it("evaluates Team Licence claimed seats as of now and nulls Individual fields", () => {
+    const testDb = createTestDb();
+    const { user: buyer, course } = seedBaseData(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+
+    const teammate = testDb
+      .insert(users)
+      .values({
+        name: "Teammate",
+        email: "teammate@example.com",
+        role: UserRole.Student,
+      })
+      .returning()
+      .get();
+
+    const teamPurchase = testDb
+      .insert(purchases)
+      .values({
+        userId: buyer.id,
+        courseId: course.id,
+        amountPaid: 29700,
+        type: PurchaseType.TeamLicence,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const { createdCoupons } = createTeamWithCoupons(testDb, {
+      courseId: course.id,
+      purchaseId: teamPurchase.id,
+      seatCount: 3,
+    });
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: teamPurchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Team changed priorities",
+        requestedAt: "2026-12-05T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const reviewNow = new Date("2026-12-07T10:00:00.000Z");
+
+    expect(evaluateEligibility(request.id, reviewNow, testDb)).toEqual({
+      purchaseType: PurchaseType.TeamLicence,
+      daysSincePurchase: 6,
+      withinRefundWindow: true,
+      underUsageLimit: null,
+      watchTimeSeconds: null,
+      noClaimedSeats: true,
+      claimedSeatsCount: 0,
+    });
+
+    // Simulate a seat being claimed -> reflected as of now
+    const firstCoupon = createdCoupons[0];
+    if (!firstCoupon) throw new Error("Expected coupon in test");
+    testDb
+      .update(coupons)
+      .set({
+        redeemedByUserId: teammate.id,
+        redeemedAt: "2026-12-06T12:00:00.000Z",
+      })
+      .where(eq(coupons.id, firstCoupon.id))
+      .run();
+
+    expect(evaluateEligibility(request.id, reviewNow, testDb)).toEqual({
+      purchaseType: PurchaseType.TeamLicence,
+      daysSincePurchase: 6,
+      withinRefundWindow: true,
+      underUsageLimit: null,
+      watchTimeSeconds: null,
+      noClaimedSeats: false,
+      claimedSeatsCount: 1,
+    });
+  });
+
+  it("returns null when refundRequestId does not exist", () => {
+    const testDb = createTestDb();
+    seedBaseData(testDb);
+
+    expect(evaluateEligibility(999999, new Date(), testDb)).toBeNull();
+  });
+});
+
+describe("refunds.server — approveRefundRequest", () => {
+  it("rejects non-admin users (Student, Instructor, unknown) with 403, making no DB changes and logging no email", () => {
+    const testDb = createTestDb();
+    const { user, instructor, course } = seedBaseData(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Not for me",
+        requestedAt: "2026-12-03T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    for (const actorId of [user.id, instructor.id, 999999]) {
+      const result = approveRefundRequest(
+        {
+          refundRequestId: request.id,
+          platformAdminId: actorId,
+          now: new Date("2026-12-04T10:00:00.000Z"),
+        },
+        testDb
+      );
+      expect(result).toEqual({
+        ok: false,
+        status: 403,
+        message: "Only Platform Admins can decide refund requests.",
+      });
+    }
+
+    const unchanged = testDb
+      .select()
+      .from(refundRequests)
+      .where(eq(refundRequests.id, request.id))
+      .get();
+    expect(unchanged?.status).toBe(RefundRequestStatus.Open);
+    expect(isActivelyEnrolled(user.id, course.id, testDb)).toBe(true);
+    expect(testDb.select().from(refunds).all()).toHaveLength(0);
+    expect(logSpy).not.toHaveBeenCalled();
+  });
+
+  it("approves an Individual Purchase, ends enrolment while preserving progress and watch time, creates one Processing refund, and logs email", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb, "Alex Admin", "alex@cadence.dev");
+    createCourseWithPrice(testDb, course.id, 12900);
+    const enrolment = grantEnrolment(user.id, course.id, testDb);
+
+    const mod = testDb
+      .insert(modules)
+      .values({ courseId: course.id, title: "Mod 1", position: 1 })
+      .returning()
+      .get();
+    const lesson = testDb
+      .insert(lessons)
+      .values({ moduleId: mod.id, title: "L1", position: 1 })
+      .returning()
+      .get();
+
+    testDb
+      .insert(lessonProgress)
+      .values({
+        userId: user.id,
+        lessonId: lesson.id,
+        status: LessonProgressStatus.Completed,
+        completedAt: "2026-12-02T10:00:00.000Z",
+      })
+      .run();
+
+    testDb
+      .insert(videoWatchEvents)
+      .values({
+        userId: user.id,
+        lessonId: lesson.id,
+        eventType: "pause",
+        positionSeconds: 900,
+      })
+      .run();
+
+    // PPP-discounted purchase -> refundableAmount is amountPaid (6450)
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 6450,
+        type: PurchaseType.Individual,
+        country: "IN",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Not the right level",
+        requestedAt: "2026-12-03T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const decisionNow = new Date("2026-12-04T15:30:00.000Z");
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const result = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: admin.id,
+        now: decisionNow,
+      },
+      testDb
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.refundRequest.status).toBe(RefundRequestStatus.Approved);
+      expect(result.refundRequest.resolvedAt).toBe(decisionNow.toISOString());
+      expect(result.refundRequest.resolvedByUserId).toBe(admin.id);
+
+      expect(result.refund.refundRequestId).toBe(request.id);
+      expect(result.refund.amount).toBe(6450);
+      expect(result.refund.status).toBe(RefundStatus.Processing);
+      expect(result.refund.createdAt).toBe(decisionNow.toISOString());
+      expect(result.refund.updatedAt).toBe(decisionNow.toISOString());
+    }
+
+    // Enrolment row kept with endedAt set; active check is false
+    expect(isActivelyEnrolled(user.id, course.id, testDb)).toBe(false);
+    const keptEnrolment = testDb
+      .select()
+      .from(enrollments)
+      .where(eq(enrollments.id, enrolment.id))
+      .get();
+    expect(keptEnrolment?.endedAt).toBe(decisionNow.toISOString());
+
+    // Lesson progress and watch events preserved
+    expect(
+      testDb
+        .select()
+        .from(lessonProgress)
+        .where(eq(lessonProgress.userId, user.id))
+        .all()
+    ).toHaveLength(1);
+    expect(
+      testDb
+        .select()
+        .from(videoWatchEvents)
+        .where(eq(videoWatchEvents.userId, user.id))
+        .all()
+    ).toHaveLength(1);
+
+    // Exactly 1 refund row exists
+    expect(testDb.select().from(refunds).all()).toHaveLength(1);
+
+    // Approval email logged
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    const logged = String(logSpy.mock.calls[0]?.[0] ?? "");
+    expect(logged).toContain(`[email] to=${user.email}`);
+    expect(logged).toContain(course.title);
+    expect(logged).toContain("$64.50");
+  });
+
+  it("allows approval even when Buyer watched >= 2h after submitting and now is past 14 days", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const mod = testDb
+      .insert(modules)
+      .values({ courseId: course.id, title: "Mod 1", position: 1 })
+      .returning()
+      .get();
+    const lesson = testDb
+      .insert(lessons)
+      .values({ moduleId: mod.id, title: "L1", position: 1 })
+      .returning()
+      .get();
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Watched more while waiting",
+        requestedAt: "2026-12-05T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    // Buyer watches >= 2h after submitting
+    testDb
+      .insert(videoWatchEvents)
+      .values({
+        userId: user.id,
+        lessonId: lesson.id,
+        eventType: "pause",
+        positionSeconds: USAGE_LIMIT_SECONDS + 1200,
+      })
+      .run();
+
+    // Admin reviews on day 30
+    const lateNow = new Date("2026-12-31T10:00:00.000Z");
+    const checklist = evaluateEligibility(request.id, lateNow, testDb);
+    expect(checklist?.underUsageLimit).toBe(false);
+    expect(checklist?.daysSincePurchase).toBe(30);
+
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const result = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: admin.id,
+        now: lateNow,
+      },
+      testDb
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.refundRequest.status).toBe(RefundRequestStatus.Approved);
+      expect(result.refund.amount).toBe(9900);
+    }
+  });
+
+  it("approves a Team Licence, stamps endedAt on all coupons, sets state refunded, creates Processing refund for full amountPaid, and logs email", () => {
+    const testDb = createTestDb();
+    const { user: buyer, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+
+    const teamPurchase = testDb
+      .insert(purchases)
+      .values({
+        userId: buyer.id,
+        courseId: course.id,
+        amountPaid: 49500,
+        type: PurchaseType.TeamLicence,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    createTeamWithCoupons(testDb, {
+      courseId: course.id,
+      purchaseId: teamPurchase.id,
+      seatCount: 5,
+    });
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: teamPurchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Bought for the wrong team",
+        requestedAt: "2026-12-03T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    expect(isTeamLicenceFrozen(teamPurchase.id, testDb)).toBe(true);
+
+    const decisionNow = new Date("2026-12-04T12:00:00.000Z");
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const result = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: admin.id,
+        now: decisionNow,
+      },
+      testDb
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.refundRequest.status).toBe(RefundRequestStatus.Approved);
+      expect(result.refund.amount).toBe(49500);
+      expect(result.refund.status).toBe(RefundStatus.Processing);
+    }
+
+    const updatedCoupons = testDb
+      .select()
+      .from(coupons)
+      .where(eq(coupons.purchaseId, teamPurchase.id))
+      .all();
+    expect(updatedCoupons).toHaveLength(5);
+    for (const coupon of updatedCoupons) {
+      expect(coupon.endedAt).toBe(decisionNow.toISOString());
+    }
+
+    expect(isTeamLicenceFrozen(teamPurchase.id, testDb)).toBe(false);
+    expect(getTeamLicenceState(teamPurchase.id, testDb)).toBe("refunded");
+
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    const logged = String(logSpy.mock.calls[0]?.[0] ?? "");
+    expect(logged).toContain(`[email] to=${buyer.email}`);
+    expect(logged).toContain("$495.00");
+  });
+
+  it("returns 404 when refund request does not exist", () => {
+    const testDb = createTestDb();
+    seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(
+      approveRefundRequest(
+        { refundRequestId: 999999, platformAdminId: admin.id },
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 404,
+      message: "Refund request not found.",
+    });
+    expect(logSpy).not.toHaveBeenCalled();
+  });
+
+  it("rolls back status update and enrolment ending and logs no email if inserting the refund row fails", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    const enrolment = grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Force rollback on duplicate refund",
+        requestedAt: "2026-12-03T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    // Pre-insert a conflicting refunds row to trigger the UNIQUE(refund_request_id) constraint mid-transaction
+    testDb
+      .insert(refunds)
+      .values({
+        refundRequestId: request.id,
+        amount: 9900,
+        status: RefundStatus.Processing,
+      })
+      .run();
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(() =>
+      approveRefundRequest(
+        {
+          refundRequestId: request.id,
+          platformAdminId: admin.id,
+          now: new Date("2026-12-04T12:00:00.000Z"),
+        },
+        testDb
+      )
+    ).toThrow();
+
+    const savedRequest = testDb
+      .select()
+      .from(refundRequests)
+      .where(eq(refundRequests.id, request.id))
+      .get();
+    expect(savedRequest?.status).toBe(RefundRequestStatus.Open);
+    expect(savedRequest?.resolvedAt).toBeNull();
+    expect(savedRequest?.resolvedByUserId).toBeNull();
+
+    const savedEnrolment = testDb
+      .select()
+      .from(enrollments)
+      .where(eq(enrollments.id, enrolment.id))
+      .get();
+    expect(savedEnrolment?.endedAt).toBeNull();
+    expect(isActivelyEnrolled(user.id, course.id, testDb)).toBe(true);
+
+    expect(logSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("refunds.server — declineRefundRequest", () => {
+  it("rejects non-admin users with 403", () => {
+    const testDb = createTestDb();
+    const { user, instructor, course } = seedBaseData(testDb);
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Changed mind",
+      })
+      .returning()
+      .get();
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    for (const actorId of [user.id, instructor.id]) {
+      expect(
+        declineRefundRequest(
+          { refundRequestId: request.id, platformAdminId: actorId },
+          testDb
+        )
+      ).toEqual({
+        ok: false,
+        status: 403,
+        message: "Only Platform Admins can decide refund requests.",
+      });
+    }
+    expect(logSpy).not.toHaveBeenCalled();
+  });
+
+  it("declines an Individual Purchase with and without declineNote, keeps enrolment active, creates no refund, and logs email", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const reqWithNote = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "First request",
+        requestedAt: "2026-12-03T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const now1 = new Date("2026-12-04T10:00:00.000Z");
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const res1 = declineRefundRequest(
+      {
+        refundRequestId: reqWithNote.id,
+        platformAdminId: admin.id,
+        declineNote: "  You have watched over 4 hours of the course.  ",
+        now: now1,
+      },
+      testDb
+    );
+
+    expect(res1.ok).toBe(true);
+    if (res1.ok) {
+      expect(res1.refundRequest.status).toBe(RefundRequestStatus.Declined);
+      expect(res1.refundRequest.resolvedAt).toBe(now1.toISOString());
+      expect(res1.refundRequest.resolvedByUserId).toBe(admin.id);
+      expect(res1.refundRequest.declineNote).toBe(
+        "You have watched over 4 hours of the course."
+      );
+    }
+
+    expect(isActivelyEnrolled(user.id, course.id, testDb)).toBe(true);
+    expect(testDb.select().from(refunds).all()).toHaveLength(0);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    const logged1 = String(logSpy.mock.calls[0]?.[0] ?? "");
+    expect(logged1).toContain(`[email] to=${user.email}`);
+    expect(logged1).toContain("You have watched over 4 hours of the course.");
+
+    // Second request declined without note (or whitespace-only note) -> stored as null
+    const reqWithoutNote = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Second request",
+        requestedAt: "2026-12-05T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const res2 = declineRefundRequest(
+      {
+        refundRequestId: reqWithoutNote.id,
+        platformAdminId: admin.id,
+        declineNote: "   ",
+        now: new Date("2026-12-06T10:00:00.000Z"),
+      },
+      testDb
+    );
+
+    expect(res2.ok).toBe(true);
+    if (res2.ok) {
+      expect(res2.refundRequest.status).toBe(RefundRequestStatus.Declined);
+      expect(res2.refundRequest.declineNote).toBeNull();
+    }
+    expect(testDb.select().from(refunds).all()).toHaveLength(0);
+    expect(logSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("declines a Team Licence request, unfreezes the licence, leaves seats endedAt null, and creates no refund", () => {
+    const testDb = createTestDb();
+    const { user: buyer, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+
+    const teamPurchase = testDb
+      .insert(purchases)
+      .values({
+        userId: buyer.id,
+        courseId: course.id,
+        amountPaid: 29700,
+        type: PurchaseType.TeamLicence,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    createTeamWithCoupons(testDb, {
+      courseId: course.id,
+      purchaseId: teamPurchase.id,
+      seatCount: 3,
+    });
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: teamPurchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Mistaken request",
+        requestedAt: "2026-12-03T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    expect(isTeamLicenceFrozen(teamPurchase.id, testDb)).toBe(true);
+    expect(getTeamLicenceState(teamPurchase.id, testDb)).toBe("frozen");
+
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const result = declineRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: admin.id,
+        now: new Date("2026-12-04T10:00:00.000Z"),
+      },
+      testDb
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.refundRequest.status).toBe(RefundRequestStatus.Declined);
+    }
+
+    expect(isTeamLicenceFrozen(teamPurchase.id, testDb)).toBe(false);
+    expect(getTeamLicenceState(teamPurchase.id, testDb)).toBe("active");
+
+    const seats = testDb
+      .select()
+      .from(coupons)
+      .where(eq(coupons.purchaseId, teamPurchase.id))
+      .all();
+    expect(seats).toHaveLength(3);
+    for (const seat of seats) {
+      expect(seat.endedAt).toBeNull();
+    }
+    expect(testDb.select().from(refunds).all()).toHaveLength(0);
+  });
+
+  it("returns 404 when refund request does not exist", () => {
+    const testDb = createTestDb();
+    seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(
+      declineRefundRequest(
+        { refundRequestId: 999999, platformAdminId: admin.id },
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 404,
+      message: "Refund request not found.",
+    });
+    expect(logSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("refunds.server — decision finality & concurrency", () => {
+  it("returns 409 naming the first Platform Admin when approving or declining an already-Approved request", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const adminA = createAdminUser(testDb, "Alice Admin", "alice@cadence.dev");
+    const adminB = createAdminUser(testDb, "Bob Admin", "bob@cadence.dev");
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Requesting refund",
+      })
+      .returning()
+      .get();
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const first = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: adminA.id,
+        now: new Date("2026-12-04T10:00:00.000Z"),
+      },
+      testDb
+    );
+    expect(first.ok).toBe(true);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+
+    // Second approve by Admin B -> 409 naming Admin A
+    const secondApprove = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: adminB.id,
+        now: new Date("2026-12-04T10:05:00.000Z"),
+      },
+      testDb
+    );
+    expect(secondApprove).toEqual({
+      ok: false,
+      status: 409,
+      message: "This request was already decided by Alice Admin.",
+    });
+
+    // Decline attempt by Admin B -> 409 naming Admin A
+    const secondDecline = declineRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: adminB.id,
+        declineNote: "Too late",
+        now: new Date("2026-12-04T10:06:00.000Z"),
+      },
+      testDb
+    );
+    expect(secondDecline).toEqual({
+      ok: false,
+      status: 409,
+      message: "This request was already decided by Alice Admin.",
+    });
+
+    // Still only 1 refund, original status & resolver unchanged, no extra emails
+    expect(testDb.select().from(refunds).all()).toHaveLength(1);
+    const saved = testDb
+      .select()
+      .from(refundRequests)
+      .where(eq(refundRequests.id, request.id))
+      .get();
+    expect(saved?.status).toBe(RefundRequestStatus.Approved);
+    expect(saved?.resolvedByUserId).toBe(adminA.id);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns 409 naming the first Platform Admin when approving or declining an already-Declined request", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const adminA = createAdminUser(testDb, "Alice Admin", "alice@cadence.dev");
+    const adminB = createAdminUser(testDb, "Bob Admin", "bob@cadence.dev");
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Requesting refund",
+      })
+      .returning()
+      .get();
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const first = declineRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: adminA.id,
+        declineNote: "Outside policy",
+        now: new Date("2026-12-04T10:00:00.000Z"),
+      },
+      testDb
+    );
+    expect(first.ok).toBe(true);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+
+    expect(
+      approveRefundRequest(
+        {
+          refundRequestId: request.id,
+          platformAdminId: adminB.id,
+          now: new Date("2026-12-04T10:05:00.000Z"),
+        },
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "This request was already decided by Alice Admin.",
+    });
+
+    expect(
+      declineRefundRequest(
+        {
+          refundRequestId: request.id,
+          platformAdminId: adminB.id,
+          now: new Date("2026-12-04T10:06:00.000Z"),
+        },
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "This request was already decided by Alice Admin.",
+    });
+
+    expect(testDb.select().from(refunds).all()).toHaveLength(0);
+    const saved = testDb
+      .select()
+      .from(refundRequests)
+      .where(eq(refundRequests.id, request.id))
+      .get();
+    expect(saved?.status).toBe(RefundRequestStatus.Declined);
+    expect(saved?.resolvedByUserId).toBe(adminA.id);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to 'another Platform Admin' when a decided request has null resolvedByUserId", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const legacyDecided = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Approved,
+        reason: "Legacy resolved without resolver id",
+        resolvedByUserId: null,
+      })
+      .returning()
+      .get();
+
+    expect(
+      approveRefundRequest(
+        { refundRequestId: legacyDecided.id, platformAdminId: admin.id },
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "This request was already decided by another Platform Admin.",
+    });
+  });
+});
+
+describe("refunds.server — markRefundIssued & markRefundFailed", () => {
+  it("transitions Processing -> Issued, updates updatedAt, and rejects further transitions with 409", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Refund please",
+      })
+      .returning()
+      .get();
+
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const approved = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: admin.id,
+        now: new Date("2026-12-04T10:00:00.000Z"),
+      },
+      testDb
+    );
+    if (!approved.ok) throw new Error("Expected approval to succeed");
+
+    const issuedAt = new Date("2026-12-05T09:00:00.000Z");
+    const issued = markRefundIssued(approved.refund.id, issuedAt, testDb);
+    expect(issued.ok).toBe(true);
+    if (issued.ok) {
+      expect(issued.refund.status).toBe(RefundStatus.Issued);
+      expect(issued.refund.updatedAt).toBe(issuedAt.toISOString());
+    }
+
+    // Cannot mark Issued again or Failed
+    expect(
+      markRefundIssued(
+        approved.refund.id,
+        new Date("2026-12-06T09:00:00.000Z"),
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "Refund is already issued and cannot be marked issued.",
+    });
+
+    expect(
+      markRefundFailed(
+        approved.refund.id,
+        new Date("2026-12-06T09:00:00.000Z"),
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "Refund is already issued and cannot be marked failed.",
+    });
+  });
+
+  it("transitions Processing -> Failed, leaves refund_requests Approved, and rejects further transitions with 409", () => {
+    const testDb = createTestDb();
+    const { user, course } = seedBaseData(testDb);
+    const admin = createAdminUser(testDb);
+    createCourseWithPrice(testDb, course.id, 9900);
+    grantEnrolment(user.id, course.id, testDb);
+
+    const purchase = testDb
+      .insert(purchases)
+      .values({
+        userId: user.id,
+        courseId: course.id,
+        amountPaid: 9900,
+        type: PurchaseType.Individual,
+        country: "US",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      })
+      .returning()
+      .get();
+
+    const request = testDb
+      .insert(refundRequests)
+      .values({
+        purchaseId: purchase.id,
+        status: RefundRequestStatus.Open,
+        reason: "Refund please",
+      })
+      .returning()
+      .get();
+
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const approved = approveRefundRequest(
+      {
+        refundRequestId: request.id,
+        platformAdminId: admin.id,
+        now: new Date("2026-12-04T10:00:00.000Z"),
+      },
+      testDb
+    );
+    if (!approved.ok) throw new Error("Expected approval to succeed");
+
+    const failedAt = new Date("2026-12-05T11:00:00.000Z");
+    const failed = markRefundFailed(approved.refund.id, failedAt, testDb);
+    expect(failed.ok).toBe(true);
+    if (failed.ok) {
+      expect(failed.refund.status).toBe(RefundStatus.Failed);
+      expect(failed.refund.updatedAt).toBe(failedAt.toISOString());
+    }
+
+    // Refund Request remains Approved
+    const savedRequest = testDb
+      .select()
+      .from(refundRequests)
+      .where(eq(refundRequests.id, request.id))
+      .get();
+    expect(savedRequest?.status).toBe(RefundRequestStatus.Approved);
+
+    // Cannot transition from Failed to Issued or Failed again
+    expect(
+      markRefundIssued(
+        approved.refund.id,
+        new Date("2026-12-06T11:00:00.000Z"),
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "Refund is already failed and cannot be marked issued.",
+    });
+
+    expect(
+      markRefundFailed(
+        approved.refund.id,
+        new Date("2026-12-06T11:00:00.000Z"),
+        testDb
+      )
+    ).toEqual({
+      ok: false,
+      status: 409,
+      message: "Refund is already failed and cannot be marked failed.",
+    });
+  });
+
+  it("returns 404 when refundId does not exist", () => {
+    const testDb = createTestDb();
+    seedBaseData(testDb);
+
+    expect(markRefundIssued(999999, new Date(), testDb)).toEqual({
+      ok: false,
+      status: 404,
+      message: "Refund not found.",
+    });
+    expect(markRefundFailed(999999, new Date(), testDb)).toEqual({
+      ok: false,
+      status: 404,
+      message: "Refund not found.",
+    });
   });
 });
