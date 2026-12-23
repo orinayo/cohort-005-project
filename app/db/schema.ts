@@ -37,6 +37,17 @@ export enum RefundRequestStatus {
   Declined = "declined",
 }
 
+export enum PurchaseType {
+  Individual = "individual",
+  TeamLicence = "team_licence",
+}
+
+export enum RefundStatus {
+  Processing = "processing",
+  Issued = "issued",
+  Failed = "failed",
+}
+
 export enum TeamMemberRole {
   Admin = "admin",
   Member = "member",
@@ -132,8 +143,15 @@ export const enrollments = sqliteTable(
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
     completedAt: text("completed_at"),
+    endedAt: text("ended_at"),
   },
-  (table) => [index("enrollments_course_idx").on(table.courseId)]
+  (table) => [
+    index("enrollments_course_idx").on(table.courseId),
+    uniqueIndex("enrollments_user_course_unique").on(
+      table.userId,
+      table.courseId
+    ),
+  ]
 );
 
 export const lessonProgress = sqliteTable(
@@ -221,6 +239,10 @@ export const purchases = sqliteTable(
       .notNull()
       .references(() => courses.id),
     amountPaid: integer("amount_paid").notNull(),
+    type: text("type")
+      .notNull()
+      .$type<PurchaseType>()
+      .default(PurchaseType.Individual),
     country: text("country"),
     createdAt: text("created_at")
       .notNull()
@@ -242,8 +264,7 @@ export const refundRequests = sqliteTable(
       .default(RefundRequestStatus.Open),
     // The learner's own words, in the box on the course page.
     reason: text("reason").notNull(),
-    // Null until someone approves — a declined request refunds nothing.
-    amountRefunded: integer("amount_refunded"),
+    declineNote: text("decline_note"),
     requestedAt: text("requested_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
@@ -252,6 +273,25 @@ export const refundRequests = sqliteTable(
   },
   (table) => [index("refund_requests_purchase_idx").on(table.purchaseId)]
 );
+
+export const refunds = sqliteTable("refunds", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  refundRequestId: integer("refund_request_id")
+    .notNull()
+    .unique()
+    .references(() => refundRequests.id),
+  amount: integer("amount").notNull(),
+  status: text("status")
+    .notNull()
+    .$type<RefundStatus>()
+    .default(RefundStatus.Processing),
+  createdAt: text("created_at")
+    .notNull()
+    .$defaultFn(() => new Date().toISOString()),
+  updatedAt: text("updated_at")
+    .notNull()
+    .$defaultFn(() => new Date().toISOString()),
+});
 
 export const teams = sqliteTable("teams", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -288,6 +328,7 @@ export const coupons = sqliteTable("coupons", {
     .references(() => purchases.id),
   redeemedByUserId: integer("redeemed_by_user_id").references(() => users.id),
   redeemedAt: text("redeemed_at"),
+  endedAt: text("ended_at"),
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),

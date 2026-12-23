@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { eq, gte, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, gte, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
@@ -11,6 +11,9 @@ import {
   CourseStatus,
   LessonProgressStatus,
   QuestionType,
+  PurchaseType,
+  RefundRequestStatus,
+  RefundStatus,
   TeamMemberRole,
 } from "../app/db/schema";
 
@@ -76,8 +79,8 @@ async function seed() {
     DROP TABLE IF EXISTS coupons;
     DROP TABLE IF EXISTS team_members;
     DROP TABLE IF EXISTS teams;
-    DROP TABLE IF EXISTS refund_requests;
     DROP TABLE IF EXISTS refunds;
+    DROP TABLE IF EXISTS refund_requests;
     DROP TABLE IF EXISTS purchases;
     DROP TABLE IF EXISTS enrollments;
     DROP TABLE IF EXISTS lessons;
@@ -2231,6 +2234,7 @@ This course is still in draft while the cluster examples are rewritten against t
       userId: students[0].id, // Emma — bought course 1 individually
       courseId: course1.id,
       amountPaid: 4999,
+      type: PurchaseType.Individual,
       country: "US",
       createdAt: daysAgo(50),
     })
@@ -2242,6 +2246,7 @@ This course is still in draft while the cluster examples are rewritten against t
       userId: students[0].id, // Emma — bought course 2 individually
       courseId: course2.id,
       amountPaid: 5999,
+      type: PurchaseType.Individual,
       country: "US",
       createdAt: daysAgo(40),
     })
@@ -2252,6 +2257,7 @@ This course is still in draft while the cluster examples are rewritten against t
       userId: students[1].id, // James — bought course 1 with PPP discount (India)
       courseId: course1.id,
       amountPaid: 2500,
+      type: PurchaseType.Individual,
       country: "IN",
       createdAt: daysAgo(45),
     })
@@ -2262,6 +2268,7 @@ This course is still in draft while the cluster examples are rewritten against t
       userId: students[2].id, // Olivia — bought course 1 individually
       courseId: course1.id,
       amountPaid: 4999,
+      type: PurchaseType.Individual,
       country: "US",
       createdAt: daysAgo(35),
     })
@@ -2272,6 +2279,7 @@ This course is still in draft while the cluster examples are rewritten against t
       userId: students[4].id, // Sophia — bought course 1 individually
       courseId: course1.id,
       amountPaid: 4999,
+      type: PurchaseType.Individual,
       country: "US",
       createdAt: daysAgo(15),
     })
@@ -2304,6 +2312,7 @@ This course is still in draft while the cluster examples are rewritten against t
       userId: bossy.id,
       courseId: course2.id,
       amountPaid: 5999 * 5,
+      type: PurchaseType.TeamLicence,
       country: "US",
       createdAt: daysAgo(30),
     })
@@ -2465,6 +2474,7 @@ This course is still in draft while the cluster examples are rewritten against t
         userId: buyer.id,
         courseId: target.course.id,
         amountPaid,
+        type: PurchaseType.Individual,
         country,
         createdAt: daysAgo(purchasedDaysAgo),
       })
@@ -2643,6 +2653,7 @@ This course is still in draft while the cluster examples are rewritten against t
         userId: teamAdmin.id,
         courseId: course.id,
         amountPaid: course.price * seats,
+        type: PurchaseType.TeamLicence,
         country: "US",
         createdAt: daysAgo(purchasedDaysAgo),
       })
@@ -2691,6 +2702,7 @@ This course is still in draft while the cluster examples are rewritten against t
           courseId: course.id,
           enrolledAt: daysAgo(redeemedDaysAgo),
         })
+        .onConflictDoNothing()
         .run();
     });
 
@@ -2715,7 +2727,7 @@ This course is still in draft while the cluster examples are rewritten against t
   );
 
   // Four seats on Design Systems, bought during launch week, none redeemed yet.
-  createTeamPurchase(
+  const martaTeamPurchase = createTeamPurchase(
     "marta.novak@student.dev",
     course3,
     4,
@@ -2723,6 +2735,47 @@ This course is still in draft while the cluster examples are rewritten against t
     4,
     []
   );
+
+  // ─── Refund Requests ───
+  // Two Open refund requests: one Individual Purchase from launch week, and one
+  // Team Licence (Marta Novak's unclaimed 4-seat Design Systems licence, making
+  // it Frozen in seed data).
+
+  const launchWeekIndividualPurchase = db
+    .select()
+    .from(schema.purchases)
+    .where(
+      and(
+        eq(schema.purchases.type, PurchaseType.Individual),
+        gte(schema.purchases.createdAt, daysAgo(8))
+      )
+    )
+    .orderBy(asc(schema.purchases.createdAt))
+    .get();
+
+  if (launchWeekIndividualPurchase) {
+    db.insert(schema.refundRequests)
+      .values({
+        purchaseId: launchWeekIndividualPurchase.id,
+        status: RefundRequestStatus.Open,
+        reason:
+          "I realised this course covers topics I already know well from work, so it isn't the right fit for me right now.",
+        requestedAt: hoursAgo(12),
+      })
+      .run();
+  }
+
+  db.insert(schema.refundRequests)
+    .values({
+      purchaseId: martaTeamPurchase.purchase.id,
+      status: RefundRequestStatus.Open,
+      reason:
+        "Our Q2 training budget was paused before anyone on the team claimed a seat, so we need a refund for this licence.",
+      requestedAt: hoursAgo(6),
+    })
+    .run();
+
+  console.log(`Created ${countRows(schema.refundRequests)} refund requests.`);
 
   // ─── Flush watch events ───
   // Batched: the heartbeat makes these by far the largest table, and one
@@ -2777,6 +2830,12 @@ This course is still in draft while the cluster examples are rewritten against t
   );
   console.log(
     `  Teams: ${countRows(schema.teams)}, coupons: ${countRows(schema.coupons)} (${countRows(schema.coupons, isNotNull(schema.coupons.redeemedByUserId))} redeemed)`
+  );
+  console.log(
+    `  Refund requests: ${countRows(schema.refundRequests)} (${countRows(schema.refundRequests, eq(schema.refundRequests.status, RefundRequestStatus.Open))} open)`
+  );
+  console.log(
+    `  Refunds: ${countRows(schema.refunds)} (${countRows(schema.refunds, eq(schema.refunds.status, RefundStatus.Issued))} issued)`
   );
 }
 
