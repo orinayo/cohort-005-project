@@ -35,6 +35,7 @@ function getCourseEnrolledStudents(courseId: number) {
       userId: enrollments.userId,
       enrolledAt: enrollments.enrolledAt,
       completedAt: enrollments.completedAt,
+      endedAt: enrollments.endedAt,
     })
     .from(enrollments)
     .where(eq(enrollments.courseId, courseId))
@@ -245,6 +246,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       email: studentUser?.email ?? "",
       enrolledAt: enrollment.enrolledAt,
       completedAt: enrollment.completedAt,
+      endedAt: enrollment.endedAt,
       progress,
       quizScores,
     };
@@ -293,6 +295,7 @@ export default function InstructorStudentRoster({
   loaderData,
 }: Route.ComponentProps) {
   const { course, students, quizCount } = loaderData;
+  const activeCount = students.filter((s) => s.endedAt === null).length;
 
   return (
     <div className="mx-auto max-w-7xl p-6 lg:p-8">
@@ -327,8 +330,7 @@ export default function InstructorStudentRoster({
       <div className="mb-4 flex items-center gap-4 text-sm text-muted-foreground">
         <span className="flex items-center gap-1.5">
           <Users className="size-4" />
-          {students.length} {students.length === 1 ? "student" : "students"}{" "}
-          enrolled
+          {activeCount} {activeCount === 1 ? "student" : "students"} enrolled
         </span>
         {quizCount > 0 && (
           <span className="flex items-center gap-1.5">
@@ -405,7 +407,11 @@ export default function InstructorStudentRoster({
                           {progressBar(student.progress)}
                         </td>
                         <td className="px-4 py-3">
-                          {student.completedAt ? (
+                          {student.endedAt ? (
+                            <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
+                              Refunded
+                            </span>
+                          ) : student.completedAt ? (
                             <span className="inline-flex items-center rounded-full bg-green-100 px-2.5 py-0.5 text-xs font-medium text-green-800 dark:bg-green-900/30 dark:text-green-400">
                               Completed
                             </span>

@@ -58,6 +58,7 @@ import {
 import { data, isRouteErrorResponse } from "react-router";
 import { z } from "zod";
 import { parseFormData, parseParams } from "~/lib/validation";
+import { countActiveEnrolments } from "~/lib/enrolments.server";
 
 function getUserById(id: number) {
   return db.select().from(users).where(eq(users.id, id)).get();
@@ -356,16 +357,6 @@ function moveLessonToModule(
     .get();
 }
 
-function getEnrollmentCountForCourse(courseId: number) {
-  const result = db
-    .select({ count: sql<number>`count(*)` })
-    .from(enrollments)
-    .where(eq(enrollments.courseId, courseId))
-    .get();
-
-  return result?.count ?? 0;
-}
-
 function getCourseEnrolledStudents(courseId: number) {
   return db
     .select({
@@ -373,6 +364,7 @@ function getCourseEnrolledStudents(courseId: number) {
       userId: enrollments.userId,
       enrolledAt: enrollments.enrolledAt,
       completedAt: enrollments.completedAt,
+      endedAt: enrollments.endedAt,
     })
     .from(enrollments)
     .where(eq(enrollments.courseId, courseId))
@@ -586,7 +578,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
 
   const lessonCount = getLessonCountForCourse(courseId);
-  const enrollmentCount = getEnrollmentCountForCourse(courseId);
+  const enrollmentCount = countActiveEnrolments(courseId);
 
   // Student roster data
   const enrolledStudents = getCourseEnrolledStudents(courseId);
@@ -632,6 +624,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       email: studentUser?.email ?? "",
       enrolledAt: enrollment.enrolledAt,
       completedAt: enrollment.completedAt,
+      endedAt: enrollment.endedAt,
       progress,
       quizScores,
     };
@@ -2073,8 +2066,8 @@ export default function InstructorCourseEditor({
           <div className="mb-4 flex items-center gap-4 text-sm text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <Users className="size-4" />
-              {students.length} {students.length === 1 ? "student" : "students"}{" "}
-              enrolled
+              {enrollmentCount}{" "}
+              {enrollmentCount === 1 ? "student" : "students"} enrolled
             </span>
             {quizCount > 0 && (
               <span className="flex items-center gap-1.5">
@@ -2161,7 +2154,11 @@ export default function InstructorCourseEditor({
                               </div>
                             </td>
                             <td className="px-4 py-3">
-                              {student.completedAt ? (
+                              {student.endedAt ? (
+                                <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
+                                  Refunded
+                                </span>
+                              ) : student.completedAt ? (
                                 <span className="inline-flex items-center rounded-full bg-green-100 px-2.5 py-0.5 text-xs font-medium text-green-800 dark:bg-green-900/30 dark:text-green-400">
                                   Completed
                                 </span>

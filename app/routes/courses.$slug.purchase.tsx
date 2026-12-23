@@ -11,12 +11,12 @@ import {
   users,
   modules,
   lessons,
-  enrollments,
   purchases,
   teams,
   teamMembers,
   coupons,
   CourseStatus,
+  PurchaseType,
   TeamMemberRole,
 } from "~/db/schema";
 import { eq, and, or, sql } from "drizzle-orm";
@@ -38,6 +38,12 @@ import { formatDuration, formatPrice } from "~/lib/utils";
 import { resolveCountry } from "~/lib/country.server";
 import { calculatePppPrice, getCountryTierInfo, COUNTRIES } from "~/lib/ppp";
 import { parseFormData, parseParams } from "~/lib/validation";
+import {
+  type AppDb,
+  countActiveEnrolments,
+  grantEnrolment,
+  isActivelyEnrolled,
+} from "~/lib/enrolments.server";
 
 function getCourseBySlug(slug: string) {
   return db.select().from(courses).where(eq(courses.slug, slug)).get();
@@ -118,74 +124,17 @@ function getLessonCountForCourse(courseId: number) {
   return count?.count ?? 0;
 }
 
-function findEnrollment(userId: number, courseId: number) {
-  return db
-    .select()
-    .from(enrollments)
-    .where(
-      and(eq(enrollments.userId, userId), eq(enrollments.courseId, courseId))
-    )
-    .get();
-}
-
-function isUserEnrolled(userId: number, courseId: number) {
-  return !!findEnrollment(userId, courseId);
-}
-
-function getEnrollmentCountForCourse(courseId: number) {
-  const result = db
-    .select({ count: sql<number>`count(*)` })
-    .from(enrollments)
-    .where(eq(enrollments.courseId, courseId))
-    .get();
-
-  return result?.count ?? 0;
-}
-
-function enrollUser(
-  userId: number,
-  courseId: number,
-  sendEmail: boolean,
-  skipValidation: boolean
-) {
-  if (!skipValidation) {
-    const existing = findEnrollment(userId, courseId);
-    if (existing) {
-      throw new Error("User is already enrolled in this course");
-    }
-
-    const course = db
-      .select()
-      .from(courses)
-      .where(eq(courses.id, courseId))
-      .get();
-    if (!course) {
-      throw new Error("Course not found");
-    }
-  }
-
-  const enrollment = db
-    .insert(enrollments)
-    .values({ userId, courseId })
-    .returning()
-    .get();
-
-  if (sendEmail) {
-    // Would send welcome email here
-  }
-
-  return enrollment;
-}
-
 function createPurchase(
   userId: number,
   courseId: number,
   amountPaid: number,
-  country: string | null
+  country: string | null,
+  type: PurchaseType = PurchaseType.Individual,
+  database: AppDb = db
 ) {
-  return db
+  return database
     .insert(purchases)
-    .values({ userId, courseId, amountPaid, country })
+    .values({ userId, courseId, amountPaid, country, type })
     .returning()
     .get();
 }
@@ -249,7 +198,13 @@ function createTeamPurchase(
   country: string | null,
   quantity: number
 ) {
-  const purchase = createPurchase(userId, courseId, amountPaid, country);
+  const purchase = createPurchase(
+    userId,
+    courseId,
+    amountPaid,
+    country,
+    PurchaseType.TeamLicence
+  );
   const team = getOrCreateTeamForUser(userId);
   const teamCoupons = generateCoupons(team.id, courseId, purchase.id, quantity);
   return { purchase, team, coupons: teamCoupons };
@@ -296,7 +251,7 @@ export async function loader({ params, request, url }: Route.LoaderArgs) {
 
   const mode = url.searchParams.get("mode");
 
-  const enrolled = isUserEnrolled(currentUserId, course.id);
+  const enrolled = isActivelyEnrolled(currentUserId, course.id);
 
   if (enrolled && mode !== "team") {
     throw redirect(`/courses/${slug}?already_enrolled=1`);
@@ -308,7 +263,7 @@ export async function loader({ params, request, url }: Route.LoaderArgs) {
   }
 
   const lessonCount = getLessonCountForCourse(course.id);
-  const enrollmentCount = getEnrollmentCountForCourse(course.id);
+  const enrollmentCount = countActiveEnrolments(course.id);
 
   const totalDuration = courseWithDetails.modules.reduce(
     (sum, mod) =>
@@ -364,11 +319,24 @@ export async function action({ params, request }: Route.ActionArgs) {
     : course.price;
 
   if (parsed.data.intent === "confirm-purchase") {
-    if (isUserEnrolled(currentUserId, course.id)) {
+    const alreadyEnrolled = db.transaction((tx) => {
+      if (isActivelyEnrolled(currentUserId, course.id, tx)) {
+        return true;
+      }
+      createPurchase(
+        currentUserId,
+        course.id,
+        pppPrice,
+        country,
+        PurchaseType.Individual,
+        tx
+      );
+      grantEnrolment(currentUserId, course.id, tx);
+      return false;
+    });
+    if (alreadyEnrolled) {
       throw redirect(`/courses/${slug}`);
     }
-    createPurchase(currentUserId, course.id, pppPrice, country);
-    enrollUser(currentUserId, course.id, false, false);
     throw redirect(`/courses/${slug}/welcome`);
   }
 
