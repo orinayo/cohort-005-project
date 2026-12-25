@@ -1,9 +1,26 @@
 import { useState } from "react";
-import { Form, useLocation } from "react-router";
+import { Form, useFetcher, useLocation } from "react-router";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import type { UserRole } from "~/db/schema";
-import { ChevronDown, ChevronUp, Globe } from "lucide-react";
+import {
+  Bell,
+  ChevronDown,
+  ChevronUp,
+  Globe,
+  Send,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { useCadenceNotifications } from "~/components/notifications/notification-provider";
+import {
+  NOTIFICATION_CATEGORY_LIST,
+  type NotificationCategory,
+  type PrototypeFeedStateOverride,
+  type PrototypeShellMode,
+  type PrototypeToastMode,
+  type PrototypeToastPosition,
+} from "~/lib/notifications.types";
 
 interface DevUser {
   id: number;
@@ -43,7 +60,32 @@ function RoleBadge({ role }: { role: string }) {
 export function DevUI({ users, currentUser, devCountry, countryTierInfo, countries }: DevUIProps) {
   const [minimized, setMinimized] = useState(false);
   const [open, setOpen] = useState(false);
+  const [notifPanelOpen, setNotifPanelOpen] = useState(true);
+  const [selectedCategory, setSelectedCategory] =
+    useState<NotificationCategory>("lesson_discussions");
   const location = useLocation();
+  const triggerFetcher = useFetcher<{
+    ok: boolean;
+    error?: string;
+    hint?: string;
+    workflowRunId?: string;
+    count?: number;
+  }>();
+  const {
+    knockConfig,
+    isConnected,
+    metadata,
+    shellMode,
+    setShellMode,
+    toastMode,
+    setToastMode,
+    toastPosition,
+    setToastPosition,
+    stateOverride,
+    setStateOverride,
+    markAllAsArchived,
+  } = useCadenceNotifications();
+  const isSending = triggerFetcher.state !== "idle";
   if (minimized) {
     return (
       <div className="fixed bottom-4 right-4 z-50">
@@ -77,7 +119,7 @@ export function DevUI({ users, currentUser, devCountry, countryTierInfo, countri
         </div>
       </div>
 
-      <div className="p-3">
+      <div className="max-h-[80vh] overflow-y-auto p-3">
         <div className="mb-2 text-xs text-muted-foreground">Current user</div>
         {currentUser ? (
           <div className="mb-3 flex items-center gap-2">
@@ -163,6 +205,229 @@ export function DevUI({ users, currentUser, devCountry, countryTierInfo, countri
                   ({Math.round(countryTierInfo.discount * 100)}% discount)
                 </span>
               )}
+            </div>
+          )}
+        </div>
+
+        {/* Notifications Prototype Controls */}
+        <div className="mt-3 border-t border-dashed pt-3">
+          <button
+            type="button"
+            onClick={() => setNotifPanelOpen(!notifPanelOpen)}
+            className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground hover:text-foreground"
+          >
+            <span className="flex items-center gap-1.5">
+              <Bell className="size-3" />
+              Notifications Prototype
+            </span>
+            <ChevronDown
+              className={cn(
+                "size-3 transition-transform",
+                notifPanelOpen && "rotate-180"
+              )}
+            />
+          </button>
+
+          {notifPanelOpen && (
+            <div className="mt-2.5 space-y-2.5">
+              <div className="flex items-center justify-between rounded-md bg-muted/60 px-2 py-1 text-[11px]">
+                <span className="flex items-center gap-1.5 truncate">
+                  <span
+                    className={cn(
+                      "size-2 shrink-0 rounded-full",
+                      isConnected ? "bg-emerald-500" : "bg-amber-500"
+                    )}
+                  />
+                  {isConnected
+                    ? `Knock EU (${knockConfig?.userId})`
+                    : "Knock idle"}
+                </span>
+                <span className="shrink-0 font-mono text-muted-foreground">
+                  {metadata.unread_count}u
+                </span>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="proto-shell-mode"
+                  className="mb-1 block text-[11px] text-muted-foreground"
+                >
+                  Shell Placement
+                </label>
+                <select
+                  id="proto-shell-mode"
+                  value={shellMode}
+                  onChange={(e) =>
+                    setShellMode(e.target.value as PrototypeShellMode)
+                  }
+                  className="w-full rounded-md border bg-background px-2 py-1 text-xs"
+                >
+                  <option value="header-bell">Header Bell + Popover</option>
+                  <option value="nav-drawer">Sidebar Nav + Slide Drawer</option>
+                  <option value="nav-page">Sidebar Nav → /notifications</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label
+                    htmlFor="proto-toast-mode"
+                    className="mb-1 block text-[11px] text-muted-foreground"
+                  >
+                    Live Toasts
+                  </label>
+                  <select
+                    id="proto-toast-mode"
+                    value={toastMode}
+                    onChange={(e) =>
+                      setToastMode(e.target.value as PrototypeToastMode)
+                    }
+                    className="w-full rounded-md border bg-background px-1.5 py-1 text-xs"
+                  >
+                    <option value="all">All</option>
+                    <option value="critical">Critical only</option>
+                    <option value="off">Off</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="proto-toast-pos"
+                    className="mb-1 block text-[11px] text-muted-foreground"
+                  >
+                    Toast Corner
+                  </label>
+                  <select
+                    id="proto-toast-pos"
+                    value={toastPosition}
+                    onChange={(e) =>
+                      setToastPosition(e.target.value as PrototypeToastPosition)
+                    }
+                    className="w-full rounded-md border bg-background px-1.5 py-1 text-xs"
+                  >
+                    <option value="top-right">Top-Right</option>
+                    <option value="bottom-left">Bottom-Left</option>
+                    <option value="bottom-right">Bottom-Right</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="proto-state-override"
+                  className="mb-1 block text-[11px] text-muted-foreground"
+                >
+                  Inspect UI State
+                </label>
+                <select
+                  id="proto-state-override"
+                  value={stateOverride}
+                  onChange={(e) =>
+                    setStateOverride(
+                      e.target.value as PrototypeFeedStateOverride
+                    )
+                  }
+                  className="w-full rounded-md border bg-background px-2 py-1 text-xs"
+                >
+                  <option value="live">Live Knock Feed</option>
+                  <option value="loading">Simulated Loading</option>
+                  <option value="empty">Simulated Empty</option>
+                  <option value="error">Simulated Error</option>
+                </select>
+              </div>
+
+              <div className="border-t border-dashed pt-2">
+                <label
+                  htmlFor="proto-event-category"
+                  className="mb-1 block text-[11px] text-muted-foreground"
+                >
+                  Trigger Live Knock Event
+                </label>
+                <select
+                  id="proto-event-category"
+                  value={selectedCategory}
+                  onChange={(e) =>
+                    setSelectedCategory(e.target.value as NotificationCategory)
+                  }
+                  className="mb-1.5 w-full rounded-md border bg-background px-2 py-1 text-xs"
+                >
+                  {NOTIFICATION_CATEGORY_LIST.map((cat) => (
+                    <option key={cat.key} value={cat.key}>
+                      {cat.label}
+                      {cat.severity === "critical" ? " (Critical)" : ""}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="flex gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    className="flex-1"
+                    disabled={!currentUser || isSending}
+                    onClick={() =>
+                      triggerFetcher.submit(
+                        { intent: "trigger", category: selectedCategory },
+                        {
+                          method: "post",
+                          action: "/api/notifications/prototype",
+                        }
+                      )
+                    }
+                  >
+                    <Send className="size-3" />
+                    {isSending ? "Sending…" : "Send"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={!currentUser || isSending}
+                    onClick={() =>
+                      triggerFetcher.submit(
+                        { intent: "trigger-burst" },
+                        {
+                          method: "post",
+                          action: "/api/notifications/prototype",
+                        }
+                      )
+                    }
+                    title="Trigger 3 notifications in sequence"
+                  >
+                    <Sparkles className="size-3" />
+                    Burst
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    disabled={!isConnected}
+                    onClick={() => void markAllAsArchived()}
+                    title="Archive all feed items"
+                    aria-label="Archive all feed items"
+                  >
+                    <Trash2 className="size-3" />
+                  </Button>
+                </div>
+
+                {triggerFetcher.data && !triggerFetcher.data.ok && (
+                  <div className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-[11px] text-destructive">
+                    <p className="font-medium">{triggerFetcher.data.error}</p>
+                    {triggerFetcher.data.hint && (
+                      <p className="mt-1 text-muted-foreground">
+                        {triggerFetcher.data.hint}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {triggerFetcher.data?.ok && (
+                  <p className="mt-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                    {triggerFetcher.data.count
+                      ? `Triggered ${triggerFetcher.data.count} Knock workflows.`
+                      : "Triggered Knock workflow — arriving via WebSocket."}
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </div>
